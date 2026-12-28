@@ -249,6 +249,7 @@ enum Source {
 struct Capture {
     ring: Arc<Ring>,
     stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Capture {
@@ -256,7 +257,7 @@ impl Capture {
         let ring = Arc::new(Ring::default());
         let stop = Arc::new(AtomicBool::new(false));
         let (r, s) = (ring.clone(), stop.clone());
-        let _ = std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("mixer-capture".into())
             .spawn(move || {
                 if let Err(e) = capture_loop(&source, &r, &s) {
@@ -265,8 +266,14 @@ impl Capture {
                         Source::Device(_) => log::warn!("mixer: microphone capture stopped: {e:#}"),
                     }
                 }
-            });
-        Self { ring, stop }
+            })
+            .ok();
+        Self { ring, stop, thread }
+    }
+
+    /// Still recording; false once the thread gave up, e.g. the device left.
+    fn alive(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
 }
 
@@ -310,6 +317,11 @@ fn capture_loop(source: &Source, ring: &Ring, stop: &AtomicBool) -> anyhow::Resu
         let result = (|| -> anyhow::Result<()> {
             while !stop.load(Ordering::Relaxed) {
                 if WaitForSingleObject(event, 100) != WAIT_OBJECT_0 {
+                    // An unplugged device may just stop signalling: ask it, so
+                    // that ends the capture instead of leaving it waiting.
+                    if matches!(source, Source::Device(_)) {
+                        cap.GetNextPacketSize()?;
+                    }
                     continue;
                 }
                 loop {
@@ -411,7 +423,8 @@ enum AudioCmd {
     Capture(HashMap<u32, u32>),
     /// Channels whose programs are rerouted (and so belong on the monitor).
     Monitored(Vec<(u32, bool)>),
-    /// Microphones to capture: (channel, device name; "" = system default).
+    /// Microphones to capture: (channel, endpoint id). Sent on every scan, so
+    /// captures that ended start again.
     Mics(HashSet<(u32, String)>),
     /// The system's default output changed: the monitor follows it.
     DefaultOutputChanged,
@@ -433,9 +446,8 @@ struct Audio {
     mic_out: Option<Output>,
     /// pid → (channel, capture).
     captures: HashMap<u32, (u32, Capture)>,
-    /// (channel, microphone) → capture; `None` while the microphone isn't
-    /// there (tried again when the set of microphones changes).
-    mics: HashMap<(u32, String), Option<Capture>>,
+    /// (channel, capture endpoint id) → capture.
+    mics: HashMap<(u32, String), Capture>,
     /// Whether devices are open and mixing — the control thread only starts
     /// captures and reroutes while this is set.
     running_flag: Arc<AtomicBool>,
@@ -656,28 +668,13 @@ impl Audio {
         self.mic_out = None;
     }
 
-    /// Start captures for microphones added to channels, drop removed ones.
+    /// Start captures for microphones that were added or came back, drop those
+    /// that left. A capture that ended by itself is started again.
     fn set_mics(&mut self, wanted: HashSet<(u32, String)>) {
-        self.mics.retain(|k, cap| wanted.contains(k) && cap.is_some());
-        let cable = self.devices.mic_out.as_deref().and_then(super::adapter).map(str::to_string);
+        self.mics.retain(|k, cap| wanted.contains(k) && cap.alive());
         for key in wanted {
-            if self.mics.contains_key(&key) {
-                continue;
-            }
-            let name = (!key.1.is_empty()).then_some(key.1.as_str());
-            let dev = find_device(&self.en, eCapture, name);
-            // Recording the Slidr Mic's own cable (say, as the default
-            // microphone) would feed the mix back into itself.
-            if dev.as_ref().map(friendly_name).as_deref().and_then(super::adapter).is_some_and(|a| Some(a) == cable.as_deref()) {
-                log::error!("mixer: microphone {:?} is the Slidr Mic itself; not captured", key.1);
-                self.mics.insert(key, None);
-                continue;
-            }
-            let cap = dev.as_ref().and_then(device_id).map(|id| Capture::spawn(Source::Device(id)));
-            if cap.is_none() {
-                log::warn!("mixer: microphone {:?} not found", key.1);
-            }
-            self.mics.insert(key, cap);
+            let id = key.1.clone();
+            self.mics.entry(key).or_insert_with(|| Capture::spawn(Source::Device(id)));
         }
     }
 
@@ -723,7 +720,6 @@ impl Audio {
             }
         }
         for ((ch, _), cap) in &self.mics {
-            let Some(cap) = cap else { continue };
             // A microphone starting up has nothing yet: silence, not an underrun.
             cap.ring.pop(&mut self.voice_buf);
             let sum = channels.entry(*ch).or_insert_with(|| vec![0.0; BLOCK_SAMPLES]);
@@ -848,8 +844,8 @@ struct Control {
     sink: Option<IMMDevice>,
     /// What the audio thread was last told to capture (to log changes only).
     capturing: HashMap<u32, u32>,
-    /// Microphones the audio thread was last told to capture.
-    mics: HashSet<(u32, String)>,
+    /// Configured microphones that can't be captured now (to log changes only).
+    mics_missing: HashSet<String>,
     /// The system's default output, as last seen (the monitor follows it).
     default_output: Option<String>,
     library: Library,
@@ -966,15 +962,13 @@ impl Control {
             self.cfg.channels.iter().map(|c| (c.id, (can_route && c.reroute) || c.mics_only())).collect();
         let _ = self.audio.send(AudioCmd::Monitored(monitored));
 
-        let mics: HashSet<(u32, String)> = if self.cfg.enabled && self.audio_running.load(Ordering::Relaxed) {
-            self.cfg.channels.iter().flat_map(|c| c.mics().map(move |m| (c.id, m.to_string()))).collect()
+        // Sent every time: the audio thread restarts captures that ended.
+        let mics = if self.cfg.enabled && self.audio_running.load(Ordering::Relaxed) {
+            self.present_mics()
         } else {
             HashSet::new()
         };
-        if mics != self.mics {
-            self.mics = mics.clone();
-            let _ = self.audio.send(AudioCmd::Mics(mics));
-        }
+        let _ = self.audio.send(AudioCmd::Mics(mics));
 
         let default_output = find_device(&self.en, eRender, None).as_ref().and_then(device_id);
         if default_output != self.default_output {
@@ -983,6 +977,41 @@ impl Control {
             }
             self.default_output = default_output;
         }
+    }
+
+    /// The channels' microphones that are there right now, as (channel,
+    /// endpoint id). By id, so a microphone picked by name and also as the
+    /// default is recorded once.
+    fn present_mics(&mut self) -> HashSet<(u32, String)> {
+        let cable = self.devices.mic_out.as_deref().and_then(super::adapter);
+        let mut present = HashSet::new();
+        let mut missing = HashSet::new();
+        for c in &self.cfg.channels {
+            for name in c.mics() {
+                let dev = find_device(&self.en, eCapture, (!name.is_empty()).then_some(name));
+                // Recording the Slidr Mic's own cable (say, as the default
+                // microphone) would feed the mix back into itself.
+                let own_cable = cable.is_some()
+                    && dev.as_ref().map(friendly_name).as_deref().and_then(super::adapter) == cable;
+                match dev.as_ref().and_then(device_id) {
+                    Some(id) if !own_cable => {
+                        if self.mics_missing.contains(name) {
+                            log::info!("mixer: microphone {name:?} is back");
+                        }
+                        present.insert((c.id, id));
+                    }
+                    _ => {
+                        if !self.mics_missing.contains(name) {
+                            let why = if own_cable { "is the Slidr Mic itself; not captured" } else { "not found" };
+                            log::warn!("mixer: microphone {name:?} {why}");
+                        }
+                        missing.insert(name.to_string());
+                    }
+                }
+            }
+        }
+        self.mics_missing = missing;
+        present
     }
 
     fn shutdown(&mut self) {
@@ -1025,7 +1054,7 @@ pub fn run(rx: Receiver<Cmd>) {
         devices: MixerDevices::default(),
         sink: None,
         capturing: HashMap::new(),
-        mics: HashSet::new(),
+        mics_missing: HashSet::new(),
         default_output: None,
         library: Library::default(),
         restore_at: None,
@@ -1111,6 +1140,42 @@ impl Stats {
 mod tests {
     use super::*;
 
+    /// A microphone that dropped out (its capture thread ended) is captured
+    /// again on the next scan, and one still running is left alone.
+    #[test]
+    fn an_ended_microphone_capture_is_started_again() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let en: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap() };
+        let mut io = Audio::new(en, Default::default());
+        let gone = (1, "no such endpoint".to_string());
+        let wanted = || HashSet::from([gone.clone()]);
+
+        io.set_mics(wanted());
+        let first = io.mics[&gone].ring.clone();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while io.mics[&gone].alive() {
+            assert!(Instant::now() < deadline, "the capture of a missing device never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        io.set_mics(wanted());
+        assert!(!Arc::ptr_eq(&first, &io.mics[&gone].ring), "not started again");
+
+        let running = Capture {
+            ring: Default::default(),
+            stop: Default::default(),
+            thread: std::thread::Builder::new().spawn(|| std::thread::sleep(Duration::from_secs(1))).ok(),
+        };
+        let ring = running.ring.clone();
+        io.mics.insert(gone.clone(), running);
+        io.set_mics(wanted());
+        assert!(Arc::ptr_eq(&ring, &io.mics[&gone].ring), "a running capture was restarted");
+
+        io.set_mics(HashSet::new());
+        assert!(io.mics.is_empty());
+    }
+
     /// End-to-end on real devices, run by hand:
     ///
     ///     SLIDR_TEST_MONITOR="Voicemeeter In 2" SLIDR_TEST_MIC_OUT="Voicemeeter In 1" \
@@ -1148,8 +1213,9 @@ mod tests {
             collapsed: false,
         };
         io.configure(MixerConfig { enabled: true, channels: vec![channel], ..Default::default() }, devices);
-        io.set_mics([(1, mic)].into_iter().collect());
-        assert!(io.monitor.is_some() && io.mic_out.is_some() && io.mics.values().all(Option::is_some));
+        let dev = find_device(&io.en, eCapture, (!mic.is_empty()).then_some(mic.as_str()));
+        io.set_mics([(1, dev.as_ref().and_then(device_id).expect("microphone not found"))].into_iter().collect());
+        assert!(io.monitor.is_some() && io.mic_out.is_some());
         let tap = Capture::spawn(Source::Process(unsafe { GetCurrentProcessId() }));
 
         let energy = |b: &[f32]| b.iter().map(|s| (*s as f64).powi(2)).sum::<f64>();

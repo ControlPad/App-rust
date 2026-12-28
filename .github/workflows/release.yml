@@ -68,9 +68,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mingw-w64 nsis
 
+      # Pinned: the Windows (mingw) build made with 1.101.0 crashed at startup
+      # (v0.6.0, never kept published); v0.5.0, made with 1.99.1, runs. Start
+      # the built slidr.exe on Windows before publishing with a newer one.
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: 1.99.1
           targets: ${{ matrix.target == 'windows' && 'x86_64-pc-windows-gnu' || '' }}
 
       - name: Cache cargo
